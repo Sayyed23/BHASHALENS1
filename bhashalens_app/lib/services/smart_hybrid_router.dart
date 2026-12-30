@@ -3,6 +3,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 
 // Note: ProcessingBackend enum is now defined in translation_history_entry.dart
 import 'package:bhashalens_app/models/translation_history_entry.dart';
+import 'package:bhashalens_app/services/text_analysis_pipeline.dart';
 
 /// Network status
 enum NetworkStatus {
@@ -74,6 +75,7 @@ class SimplificationRoutingContext extends RoutingContext {
 /// Implements the routing logic defined in the design document
 class SmartHybridRouter {
   final Connectivity _connectivity;
+  final TextAnalysisPipeline _analysisPipeline;
 
   // Configurable thresholds
   final int batteryThreshold;
@@ -81,9 +83,11 @@ class SmartHybridRouter {
 
   SmartHybridRouter({
     Connectivity? connectivity,
+    TextAnalysisPipeline? analysisPipeline,
     this.batteryThreshold = 20,
     this.cloudTimeout = const Duration(seconds: 5),
-  })  : _connectivity = connectivity ?? Connectivity();
+  })  : _connectivity = connectivity ?? Connectivity(),
+        _analysisPipeline = analysisPipeline ?? TextAnalysisPipeline();
 
   /// Determine processing backend for translation requests
   Future<ProcessingBackend> routeTranslation(RoutingContext context) async {
@@ -185,28 +189,24 @@ class SmartHybridRouter {
     }
   }
 
-  /// Estimate request complexity based on input characteristics
+  /// Estimate request complexity using linguistic, script, and domain analysis.
   ComplexityLevel estimateComplexity({
     required String text,
     String? context,
     List<dynamic>? history,
   }) {
-    // Simple heuristics for complexity estimation
-    final textLength = text.length;
-    final hasContext = context != null && context.isNotEmpty;
-    final hasHistory = history != null && history.isNotEmpty;
+    final assessment = _analysisPipeline.assessComplexity(
+      text: text,
+      context: context,
+      history: history,
+    );
 
-    // Complex: Long text with context/history
-    if (textLength > 500 || (textLength > 200 && (hasContext || hasHistory))) {
+    if (assessment.score >= 0.60) {
       return ComplexityLevel.complex;
     }
-
-    // Moderate: Medium text or has context
-    if (textLength > 100 || hasContext || hasHistory) {
+    if (assessment.score >= 0.30) {
       return ComplexityLevel.moderate;
     }
-
-    // Simple: Short text without context
     return ComplexityLevel.simple;
   }
 

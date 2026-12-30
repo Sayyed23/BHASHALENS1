@@ -2,16 +2,31 @@ import 'dart:convert';
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:google_generative_ai/google_generative_ai.dart';
+import 'package:bhashalens_app/models/detected_intent.dart';
 import 'package:bhashalens_app/services/local_storage_service.dart';
+import 'package:bhashalens_app/services/rule_engine.dart';
+import 'package:bhashalens_app/services/text_analysis_pipeline.dart';
 
 class GeminiService {
   final String? apiKey;
   final LocalStorageService localStorageService;
+  final RuleEngine _ruleEngine;
+  final TextAnalysisPipeline _analysisPipeline;
+  final Map<String, String> _translationCache = {};
+  static const int _maxCacheEntries = 100;
+  static const double _minCacheConfidence = 0.6;
+
   late GenerativeModel _model;
   late GenerativeModel _visionModel;
   bool _isInitialized = false;
 
-  GeminiService({this.apiKey, required this.localStorageService});
+  GeminiService({
+    this.apiKey,
+    required this.localStorageService,
+    RuleEngine? ruleEngine,
+    TextAnalysisPipeline? analysisPipeline,
+  })  : _ruleEngine = ruleEngine ?? RuleEngine(),
+        _analysisPipeline = analysisPipeline ?? TextAnalysisPipeline();
   // Initialization is deferred to explicit `initialize()` call
   // to avoid fire-and-forget async in constructor
 
@@ -113,7 +128,7 @@ class GeminiService {
     }
   }
 
-  // Translate text using Gemini
+  // Translate text using Gemini with RuleEngine context injection & caching
   Future<String> translateText(
     String text,
     String targetLanguage, {
@@ -123,37 +138,85 @@ class GeminiService {
       throw Exception('Gemini service not initialized');
     }
 
+    final normalizedInput = text.trim().replaceAll(RegExp(r'\s+'), ' ');
+    final cacheKey =
+        '$normalizedInput|${sourceLanguage ?? "auto"}|$targetLanguage';
+    final cached = _translationCache[cacheKey];
+    if (cached != null) {
+      return cached;
+    }
+
     try {
       final String targetName = _getLanguageName(targetLanguage);
-      // Treat 'auto' as null - we don't want "from Auto-detect" in prompts
       final String? sourceName =
           (sourceLanguage != null && sourceLanguage != 'auto')
               ? _getLanguageName(sourceLanguage)
               : null;
 
-      String prompt;
-      if (sourceName != null) {
-        prompt =
-            'You are a professional translator. Translate the following text from $sourceName to $targetName. Maintain the original meaning, tone, and context. Only return the translated text, nothing else:\n\n$text';
-      } else {
-        prompt =
-            'You are a professional translator. Translate the following text to $targetName. Maintain the original meaning, tone, and context. Only return the translated text, nothing else:\n\n$text';
-      }
+      final intent = _ruleEngine.analyze(normalizedInput);
+      final scriptProfile = _analysisPipeline.analyzeScripts(normalizedInput);
+
+      final contextHints = <String>[
+        if (intent.context != ContextType.general)
+          'Domain context: ${intent.context.name}.',
+        if (intent.tone != ToneType.neutral)
+          'Preserve ${intent.tone.name} tone.',
+        if (scriptProfile.isCodeMixed)
+          'Input contains code-mixed scripts; normalize naturally into $targetName.',
+      ].join(' ');
+
+      final direction = sourceName != null ? 'from $sourceName to $targetName' : 'to $targetName';
+      final prompt =
+          'You are a professional translator. Translate the following text $direction. '
+          'Maintain the original meaning, tone, and context. $contextHints '
+          'Only return the translated text, nothing else:\n\n$text';
 
       await _checkAndIncrementLimit();
 
       final content = [Content.text(prompt)];
       debugPrint('Gemini Translation Prompt: $prompt');
       final response = await _model.generateContent(content);
-      final translation = response.text ?? 'Translation failed';
-      debugPrint('Gemini Translation Raw Response: ${response.text}');
+      final rawTranslation = response.text?.trim();
+      if (rawTranslation == null || rawTranslation.isEmpty) {
+        throw Exception('Empty translation response from Gemini');
+      }
+      final translation = _sanitizeTranslationOutput(rawTranslation);
+      if (translation.isEmpty) {
+        throw Exception('Empty translation response from Gemini');
+      }
 
-      debugPrint('Translation: $translation');
-      return translation.trim();
+      final confidence = _analysisPipeline.calibrateConfidence(
+        sourceText: text,
+        translatedText: translation,
+        sourceLang: sourceLanguage ?? 'auto',
+        targetLang: targetLanguage,
+        backendPrior: 0.92,
+      );
+      debugPrint(
+        'Gemini Translation Raw Response: ${response.text} '
+        '(calibrated confidence=${confidence.toStringAsFixed(2)})',
+      );
+
+      if (translation.isNotEmpty && confidence >= _minCacheConfidence) {
+        if (_translationCache.length >= _maxCacheEntries) {
+          _translationCache.remove(_translationCache.keys.first);
+        }
+        _translationCache[cacheKey] = translation;
+      }
+
+      return translation;
     } catch (e) {
       debugPrint('Error translating text: $e');
       throw Exception('Failed to translate text: $e');
     }
+  }
+
+  String _sanitizeTranslationOutput(String output) {
+    var cleaned = output.trim();
+    if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length > 2) {
+      cleaned = cleaned.substring(1, cleaned.length - 1).trim();
+    }
+    return cleaned;
   }
 
   String _getLanguageName(String code) {

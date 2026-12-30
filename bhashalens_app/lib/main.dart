@@ -44,6 +44,11 @@ import 'package:bhashalens_app/services/export_service.dart';
 import 'package:bhashalens_app/services/monitoring_service.dart';
 import 'package:bhashalens_app/services/ml_kit_translation_service.dart';
 import 'package:bhashalens_app/services/gemini_service.dart';
+import 'package:bhashalens_app/services/offline_explain_service.dart';
+import 'package:bhashalens_app/services/rule_engine.dart';
+import 'package:bhashalens_app/services/smart_hybrid_router.dart';
+import 'package:bhashalens_app/services/text_analysis_pipeline.dart';
+import 'package:bhashalens_app/services/tflite_translation_engine.dart';
 
 // Other
 import 'package:bhashalens_app/theme/app_theme.dart';
@@ -120,14 +125,29 @@ void main() async {
     Provider<MonitoringService>(
       create: (context) => MonitoringService(),
     ),
+    Provider<RuleEngine>(create: (_) => RuleEngine()),
+    Provider<TextAnalysisPipeline>(
+      create: (context) => TextAnalysisPipeline(
+        ruleEngine: context.read<RuleEngine>(),
+      ),
+    ),
+    Provider<SmartHybridRouter>(
+      create: (context) => SmartHybridRouter(
+        analysisPipeline: context.read<TextAnalysisPipeline>(),
+      ),
+    ),
     ProxyProvider<LocalStorageService, HybridTranslationService>(
-      update: (_, localStorage, __) {
-        debugPrint('Providing HybridTranslationService (Gemini Strict)...');
+      update: (context, localStorage, __) {
+        debugPrint('Providing HybridTranslationService (Smart Hybrid)...');
         try {
           final service = HybridTranslationService(
             localStorageService: localStorage,
             onDeviceTranslation: MlKitTranslationService(),
+            tfliteEngine: TFLiteTranslationEngine(),
             onDeviceLLM: geminiService,
+            router: context.read<SmartHybridRouter>(),
+            analysisPipeline: context.read<TextAnalysisPipeline>(),
+            offlineExplainService: OfflineExplainService(),
           );
           debugPrint('HybridTranslationService provided successfully.');
           return service;

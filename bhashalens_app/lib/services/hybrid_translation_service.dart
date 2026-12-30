@@ -1,6 +1,10 @@
 import 'dart:convert';
+import 'package:bhashalens_app/models/language_pair.dart';
 import 'package:bhashalens_app/models/translation_history_entry.dart';
+import 'package:bhashalens_app/services/offline_explain_service.dart';
 import 'package:bhashalens_app/services/smart_hybrid_router.dart';
+import 'package:bhashalens_app/services/text_analysis_pipeline.dart';
+import 'package:bhashalens_app/services/tflite_translation_engine.dart';
 import 'package:flutter/foundation.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'ml_kit_translation_service.dart';
@@ -11,17 +15,33 @@ import 'package:bhashalens_app/debug_session_log.dart';
 /// Unified translation service that routes between on-device and cloud
 class HybridTranslationService {
   final MlKitTranslationService _onDeviceTranslation;
+  final TFLiteTranslationEngine _tfliteEngine;
   final GeminiService _onDeviceLLM;
   final LocalStorageService _localStorageService;
+  final SmartHybridRouter _router;
+  final TextAnalysisPipeline _analysisPipeline;
+  final OfflineExplainService _offlineExplainService;
+  final double _minTfliteConfidence;
 
   HybridTranslationService({
     required LocalStorageService localStorageService,
     MlKitTranslationService? onDeviceTranslation,
+    TFLiteTranslationEngine? tfliteEngine,
     GeminiService? onDeviceLLM,
+    SmartHybridRouter? router,
+    TextAnalysisPipeline? analysisPipeline,
+    OfflineExplainService? offlineExplainService,
+    double minTfliteConfidence = 0.65,
   })  : _localStorageService = localStorageService,
         _onDeviceTranslation = onDeviceTranslation ?? MlKitTranslationService(),
+        _tfliteEngine = tfliteEngine ?? TFLiteTranslationEngine(),
         _onDeviceLLM = onDeviceLLM ??
-            GeminiService(localStorageService: localStorageService);
+            GeminiService(localStorageService: localStorageService),
+        _analysisPipeline = analysisPipeline ?? TextAnalysisPipeline(),
+        _router = router ?? SmartHybridRouter(),
+        _offlineExplainService =
+            offlineExplainService ?? OfflineExplainService(),
+        _minTfliteConfidence = minTfliteConfidence;
 
   /// Translate text with hybrid routing
   Future<HybridTranslationResult> translateText({
@@ -32,62 +52,72 @@ class HybridTranslationService {
     String? userId,
   }) async {
     debugPrint('HybridTranslationService: Translating text: $sourceText');
-    final connectivityResult = await Connectivity().checkConnectivity();
-    final isOffline = connectivityResult.contains(ConnectivityResult.none);
+    final routingContext = await _router.createContext(
+      text: sourceText,
+      userPreference: userPreference,
+      mode: 'translation',
+    );
+    final backend = await _router.routeTranslation(routingContext);
+    final complexity = _analysisPipeline.assessComplexity(text: sourceText);
 
-    // Rule 0: If web environment, ALWAYS use Gemini as ML Kit is not supported
-    final backend = kIsWeb ? ProcessingBackend.gemini : (isOffline ? ProcessingBackend.mlKit : ProcessingBackend.gemini);
-    
-    debugPrint('HybridTranslationService: Decision (Web-Aware): ${backend.name}');
+    debugPrint(
+      'HybridTranslationService: Routed to ${backend.name} '
+      '(complexity=${complexity.score.toStringAsFixed(2)}, '
+      'intent=${complexity.intent.intent.name})',
+    );
     final startTime = DateTime.now();
     // #region agent log
     DebugSessionLog.log(
       'hybrid_translation_service.dart:translateText',
       'backend_routed',
-      data: {'backend': backend.name},
+      data: {'backend': backend.name, 'complexity': complexity.score},
       hypothesisId: 'H3',
     );
     // #endregion
 
     try {
       if (backend == ProcessingBackend.gemini) {
-        // Strictly use Gemini as requested by the user
-        debugPrint(
-            'HybridTranslationService: Executing Gemini Translation (Strict Mode)');
         try {
           final geminiResult = await _onDeviceLLM.translateText(
             sourceText,
             targetLang,
-            sourceLanguage: sourceLang, // Pass source lang if available
+            sourceLanguage: sourceLang,
           );
 
           final processingTime = DateTime.now().difference(startTime);
+          final confidence = _analysisPipeline.calibrateConfidence(
+            sourceText: sourceText,
+            translatedText: geminiResult,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            backendPrior: 0.92,
+          );
 
           final result = HybridTranslationResult(
             translatedText: geminiResult,
-            confidence: 0.95, // Improved confidence estimate for Gemini
+            confidence: confidence,
             backend: ProcessingBackend.gemini,
             processingTimeMs: processingTime.inMilliseconds,
             success: true,
           );
 
-          // Save to local history for sync
           _saveToLocalHistory(
             sourceText: sourceText,
             targetText: geminiResult,
             sourceLang: sourceLang,
             targetLang: targetLang,
             backend: 'gemini',
+            category: complexity.intent.context.name,
           );
 
           return result;
         } catch (e) {
           debugPrint('Gemini translation failed: $e');
-          // Fall back to ML Kit if Gemini fails, unless it's strictly online-only
+          // Fall back to on-device engine on mobile
         }
       }
 
-      // On web, ML Kit is unavailable — return error instead of silent failure
+      // On web, on-device ML Kit / TFLite is unavailable — return error
       if (kIsWeb) {
         return HybridTranslationResult(
           translatedText: '',
@@ -99,32 +129,46 @@ class HybridTranslationService {
         );
       }
 
-      // Use ML Kit translation (either as primary choice or fallback from Gemini)
-      final onDeviceResult = await _onDeviceTranslation.translate(
-        text: sourceText,
-        sourceLanguage: sourceLang,
-        targetLanguage: targetLang,
+      // Try custom TFLite engine first if a local model is available for the pair
+      final tfliteText = await _tryTfliteTranslation(
+        sourceText: sourceText,
+        sourceLang: sourceLang,
+        targetLang: targetLang,
       );
+
+      final onDeviceResult = tfliteText ??
+          await _onDeviceTranslation.translate(
+            text: sourceText,
+            sourceLanguage: sourceLang,
+            targetLanguage: targetLang,
+          );
 
       final processingTime = DateTime.now().difference(startTime);
       final translatedText = onDeviceResult ?? '';
+      final confidence = _analysisPipeline.calibrateConfidence(
+        sourceText: sourceText,
+        translatedText: translatedText,
+        sourceLang: sourceLang,
+        targetLang: targetLang,
+        backendPrior: tfliteText != null ? 0.80 : 0.84,
+      );
 
       final result = HybridTranslationResult(
         translatedText: translatedText,
-        confidence: 0.85, // ML Kit doesn't provide confidence
+        confidence: confidence,
         backend: ProcessingBackend.mlKit,
         processingTimeMs: processingTime.inMilliseconds,
-        success: true,
+        success: translatedText.isNotEmpty,
       );
 
-      // Save to local history for sync
       if (translatedText.isNotEmpty) {
         _saveToLocalHistory(
           sourceText: sourceText,
           targetText: translatedText,
           sourceLang: sourceLang,
           targetLang: targetLang,
-          backend: 'ml_kit',
+          backend: tfliteText != null ? 'tflite' : 'ml_kit',
+          category: complexity.intent.context.name,
         );
       }
 
@@ -287,6 +331,37 @@ class HybridTranslationService {
     }
   }
 
+  Future<String?> _tryTfliteTranslation({
+    required String sourceText,
+    required String sourceLang,
+    required String targetLang,
+  }) async {
+    const supportedCodes = {'hi', 'mr', 'en'};
+    if (!supportedCodes.contains(sourceLang) ||
+        !supportedCodes.contains(targetLang) ||
+        sourceLang == targetLang) {
+      return null;
+    }
+    final pair = LanguagePair(
+      source: Language.fromCode(sourceLang),
+      target: Language.fromCode(targetLang),
+    );
+    if (!await _tfliteEngine.isLanguagePairAvailable(pair)) {
+      return null;
+    }
+    final res = await _tfliteEngine.translate(
+      text: sourceText,
+      sourceLang: pair.source,
+      targetLang: pair.target,
+    );
+    return res.success &&
+            res.translatedText.isNotEmpty &&
+            res.confidence >= _minTfliteConfidence &&
+            _tfliteEngine.lastUnknownTokenRatio <= 0.5
+        ? res.translatedText
+        : null;
+  }
+
   /// Explain text with hybrid routing
   Future<Map<String, dynamic>> explainText({
     required String text,
@@ -295,23 +370,28 @@ class HybridTranslationService {
     DataUsagePreference? userPreference,
     String? userId,
   }) async {
-    final connectivityResult = await Connectivity().checkConnectivity();
-    final isOffline = connectivityResult.contains(ConnectivityResult.none);
+    final routingContext = await _router.createContext(
+      text: text,
+      userPreference: userPreference,
+      mode: 'explain',
+    );
+    final backend = await _router.routeAssistance(routingContext);
 
     try {
-      if (isOffline && !kIsWeb) {
-        throw Exception('Explanation requires an internet connection.');
+      if (backend != ProcessingBackend.gemini && !kIsWeb) {
+        final offlineMap = await _offlineExplainService.explainAsMap(text);
+        offlineMap['model'] = 'offline-rule-engine';
+        offlineMap['backend'] = 'on_device';
+        return offlineMap;
       }
 
-      // Strictly use Gemini
-      debugPrint('HybridTranslationService: Executing Gemini Explain (Strict Mode)');
       final jsonResponse = await _onDeviceLLM.explainTextWithContext(
         text,
         targetLanguage: targetLanguage,
         sourceLanguage: sourceLanguage,
       );
 
-      jsonResponse['model'] = 'gemini-strict';
+      jsonResponse['model'] = 'gemini-hybrid';
       jsonResponse['backend'] = 'gemini';
       if (!jsonResponse.containsKey('translation') ||
           jsonResponse['translation'] == null) {
@@ -326,12 +406,19 @@ class HybridTranslationService {
 
       return jsonResponse;
     } catch (e) {
-      debugPrint('Hybrid explain failed: $e');
-      return {
-        'explanation': 'Explanation failed to generate.',
-        'model': 'error',
-        'backend': 'error',
-      };
+      debugPrint('Hybrid explain failed, trying offline rule engine: $e');
+      try {
+        final offlineMap = await _offlineExplainService.explainAsMap(text);
+        offlineMap['model'] = 'offline-rule-engine-fallback';
+        offlineMap['backend'] = 'on_device';
+        return offlineMap;
+      } catch (_) {
+        return {
+          'explanation': 'Explanation failed to generate.',
+          'model': 'error',
+          'backend': 'error',
+        };
+      }
     }
   }
 
