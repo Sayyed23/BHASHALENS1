@@ -165,12 +165,11 @@ class TextAnalysisPipeline {
     final diversityScore = wordCount >= 6 ? lexicalDiversity : 0.2;
 
     var domainBoost = 0.0;
-    if (intent.sensitivity == SensitivityLevel.high) {
+    if (intent.sensitivity == SensitivityLevel.medical ||
+        intent.sensitivity == SensitivityLevel.legal) {
       domainBoost += 0.25;
-    } else if (intent.sensitivity == SensitivityLevel.medium) {
-      domainBoost += 0.12;
     }
-    if (intent.context != ContextType.general) {
+    if (intent.context != ContextType.unknown) {
       domainBoost += 0.1;
     }
     if (scriptProfile.isCodeMixed) {

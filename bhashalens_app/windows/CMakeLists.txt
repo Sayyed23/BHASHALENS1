@@ -63,6 +63,21 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# Keep older Windows plugin sources buildable with current MSVC toolchains.
+# Firebase Auth emits C4238 in generated/plugin code, and the current
+# permission_handler_windows release still uses /await and the experimental
+# coroutine header. Scope the compatibility settings to those plugin targets.
+if(MSVC)
+  if(TARGET firebase_auth_plugin)
+    target_compile_options(firebase_auth_plugin PRIVATE /wd4238)
+  endif()
+
+  if(TARGET permission_handler_windows_plugin)
+    target_compile_definitions(permission_handler_windows_plugin PRIVATE
+      _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+  endif()
+endif()
+
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can

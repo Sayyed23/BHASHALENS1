@@ -157,7 +157,7 @@ class GeminiService {
       final scriptProfile = _analysisPipeline.analyzeScripts(normalizedInput);
 
       final contextHints = <String>[
-        if (intent.context != ContextType.general)
+        if (intent.context != ContextType.unknown)
           'Domain context: ${intent.context.name}.',
         if (intent.tone != ToneType.neutral)
           'Preserve ${intent.tone.name} tone.',
